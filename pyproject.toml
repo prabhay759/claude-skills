@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "claude-skills"
+version = "0.2.0"
+description = "TextGrad-style optimiser for a Claude code-review skill.md, with a planted-bug TypeScript benchmark."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Prabhay Gupta" }]
+requires-python = ">=3.10"
+# Runtime uses only the standard library plus the `claude` CLI (Claude Code),
+# which must be installed and signed in separately.
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"
