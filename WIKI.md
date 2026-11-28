@@ -1,5 +1,13 @@
 # TextGrad Skill Optimizer — Project Wiki
 
+> **Read this first.** The results described here (baseline 0.233, epochs 1–5,
+> test 0.861) come from the original run, made *before* the boundary-aware scorer,
+> failure accounting, minimum-delta gate and leakage fixes landed. The committed
+> numbers are kept unchanged as a record. Some sections below therefore describe
+> how that run behaved, and they are marked where the code now behaves
+> differently. A clean re-run is still needed. See the README section
+> "Committed results and what they mean".
+
 > **One-line summary**: A general framework that automatically improves an AI agent's
 > instruction document by measuring what it gets wrong on a benchmark and using a
 > stronger model to propose targeted fixes — no human rewriting required.
@@ -183,7 +191,7 @@ For each epoch N:
   │  S_after = mean score on selection split                         │
   │  delta = S_after − S_before                                      │
   │                                                                   │
-  │  IF delta > 0:                                                    │
+  │  IF delta ≥ min_delta on every run (and no failed tasks):         │
   │    skill.md ← candidate_skill.md    (ACCEPTED ✓)                 │
   │    S_before ← S_after                                            │
   │  ELSE:                                                            │
@@ -204,7 +212,7 @@ The framework maintains two distinct ways of improving the skill:
 
 | Channel | Trigger | Content |
 |---|---|---|
-| **Inline edit** (main body of skill.md) | Only when `delta > 0` | Concrete checklist items added to the relevant section |
+| **Inline edit** (main body of skill.md) | Only when `delta ≥ min_delta` (default 0.02; originally `delta > 0`) | Concrete checklist items added to the relevant section |
 | **SLOW_UPDATE block** (always updated) | Every epoch | Strategic meta-patterns: which categories are hardest, how to approach them |
 
 The inline edits teach the agent *what to look for*. The slow update teaches it *how to look*. Together they cover both specific techniques and general review philosophy.
@@ -275,6 +283,7 @@ The TypeScript codebase was chosen because it mixes static types (catchable by t
 | Train split | 80 tasks |
 | Selection split | 20 tasks |
 | Test split | 50 tasks (locked) |
+| Bug-free controls (dataset v2 only) | 6 (one per scenario, split 2 / 2 / 2) |
 
 ### The 6 TypeScript Scenarios
 
@@ -323,31 +332,56 @@ Each task is formatted as a unified diff (`--- /dev/null`, `+++ b/filename`) —
   └── 50 tasks → test    (locked — run exactly once at the end)
 ```
 
+**Dataset versions.** `data/tasks.json` (v1) is the original 150 tasks, and every
+committed result used it. `data/tasks_v2.json` (v2, the default for new runs) holds
+the same 150 tasks plus `task_151` to `task_156`. Those six are bug-free control PRs
+with every planted bug fixed, and they measure false alarms. They are split by an
+independent seeded shuffle, so no v1 task changes split.
+
+**Note:** splits are by *variant*, not by scenario. All three splits contain the same
+6 scenarios and 30 bug types, so the test score measures in-distribution
+generalisation only.
+
 ---
 
 ## 8. The Scorer (Objective Function)
 
 ### Algorithm
 
-For each planted bug in a task, check whether any of its keyword signals appear as substrings in the reviewer's normalized output text:
+For each planted bug in a task, the scorer checks whether any of its keywords appear in the reviewer's normalised output text (lower-cased, with whitespace collapsed). Keywords are matched on **word / phrase boundaries**:
 
 ```python
-def score_review(review: str, task: dict) -> ScoreResult:
-    normalized = re.sub(r'\s+', ' ', review.lower())
-    for bug in task["bugs"]:
-        caught = any(keyword in normalized for keyword in bug["keywords"])
-    score = n_caught / n_bugs   # → [0.0, 1.0]
+score = n_caught / n_bugs   # recall, in [0.0, 1.0]
 ```
+
+The original run used raw substring matching. That produced false matches:
+`EX` (the Redis expiry flag) matched "context", `any` matched "company" and
+"anyway", and `100` matched "1000". The boundary is now enforced only on a side
+of the keyword that starts or ends with a letter, digit or underscore, so
+`.catch()`, `rows[0]` and `>= RATE_LIMIT` still work. Common inflections are
+allowed: "revoke" matches "revoked", and "expire" matches "expiring". Re-scoring the
+committed reviews with the boundary matcher changes almost nothing. Test recall
+stays at 0.861 (ok-only), and the baseline drops from 0.233 to 0.217, because
+"Stripe" no longer matches `stripeService.ts`.
+
+**Precision.** The original scorer measured recall only. Each
+`[SEVERITY: …]` finding is now checked against the planted bugs. A finding that
+mentions none of them counts as *spurious*, and
+`finding_precision = matched findings / all findings`. Bug-free control tasks
+score 1.0 only when the review raises no findings. On the committed test
+reviews, 53 of 161 tagged findings (0.671 precision) match no planted bug.
 
 ### Example Bug Keywords
 
+These are the exact keyword lists from `src/dataset/scenarios.py`:
+
 | Bug key | Keywords the scorer looks for |
 |---|---|
-| `key_collision` | `"namespace"`, `"key collision"`, `"prefix"`, `"cache key"`, `"namespaced"`, `"collision"` |
-| `stampede` | `"stampede"`, `"thundering herd"`, `"mutex"`, `"singleflight"`, `"concurrent"`, `"lock"` |
-| `hardcoded_secret` | `"hardcoded"`, `"jwt_secret"`, `"secret literal"`, `"process.env"` |
-| `cents_vs_dollars` | `"cents"`, `"dollars"`, `"/ 100"`, `"* 100"`, `"denomination"` |
-| `memory_leak` | `"memory leak"`, `"cleanup"`, `"unmount"`, `"removeEventListener"` |
+| `key_collision` | `namespace`, `key collision`, `prefix`, `cache key`, `conflict`, `namespaced`, `collision` |
+| `stampede` | `stampede`, `cache stampede`, `race condition`, `lock`, `mutex`, `concurrent`, `singleflight`, `thundering herd` |
+| `hardcoded_secret` | `hardcoded`, `hard-coded`, `secret`, `environment variable`, `process.env`, `JWT_SECRET`, `plaintext` |
+| `cents_vs_dollars` | `cents`, `currency`, `smallest unit`, `multiply by 100`, `Stripe amount`, `dollars`, `100` |
+| `memory_leak` | `memory leak`, `cleanup`, `AbortController`, `abort`, `unmount`, `return function`, `cancel request` |
 
 ### Why Not Use LLM Scoring?
 
@@ -357,7 +391,7 @@ def score_review(review: str, task: dict) -> ScoreResult:
 | Determinism | 100% | Varies across calls |
 | Cost | $0 | ~$0.01–0.05 per task |
 | Auditability | Exact string, easy to debug | Black box |
-| False positives | Low (domain-tuned keywords) | Possible hallucination |
+| False positives | Real: generic keywords (`catch`, `null`, `performance`) match many reviews, and a keyword mentioned while calling the code fine still counts | Possible hallucination |
 
 For a benchmark of 150 tasks run multiple times per epoch, keyword matching is the right trade-off.
 
@@ -412,7 +446,10 @@ This is intentional — if the skill were perfect from the start, there would be
 |---|---|
 | **Initial** | 6 bare bullet points in Step 3 |
 | **After Epoch 1** | Logic bullet expanded with 3 cache-specific sub-patterns (key collision, unused TTL, stampede) |
-| **After Epoch 2 slow_update** | SLOW_UPDATE block refined to add money-unit (cents/dollars) guidance and memory leak hunting |
+| **After Epoch 2 slow_update** | SLOW_UPDATE block refined to add money-unit (cents/dollars) guidance and memory leak hunting (the epoch 2 inline edit itself was rejected) |
+| **After Epoch 3** | Accepted: "scan every call site" and multi-tenant checks added under cache key collisions |
+| **Epochs 4–5** | Both inline edits rejected; only the SLOW_UPDATE block changed |
+| **This branch** | The output example was replaced with a generic one. The old example mirrored three planted `auth_service` bugs almost word for word (see §11 caveats) |
 
 ---
 
@@ -529,6 +566,10 @@ Top missed bugs:
   cents_vs_dollars      1×
 ```
 
+> Only 65 of the 80 train tasks were scored, and the other 15 were dropped. With them
+> counted as 0, the train mean is 0.717 rather than 0.882. The current runner records
+> and counts every failed task.
+
 The signal is unambiguous: `key_collision` was planted in 8 tasks and caught in 0 of them. `stampede` planted in 5, caught in 3. Logic is the only weak category, and almost all the misses are cache-specific patterns the initial skill never mentioned.
 
 ---
@@ -622,6 +663,11 @@ executes fetchFn per key.
 
 **Score: 1.00 / 1.00** — all three planted bugs caught. The review now uses exactly the keywords the scorer looks for: "TTL", "indefinitely", "stampede", "concurrent", "lock".
 
+> That is a warning sign as much as a success. In this run the optimizer's failure
+> analysis included each missed bug's scorer keywords (`Score keywords: [...]`), so
+> edits could teach the reviewer the scorer's trigger words. The current code no
+> longer shows keyword lists to the optimizer and accepts only train-split results.
+
 ---
 
 ### The Selection Gate
@@ -632,7 +678,13 @@ The updated skill.md was run against all 20 selection tasks:
 Selection  before=0.233  after=0.951  Δ=+0.718  ACCEPTED ✓
 ```
 
-Since `delta > 0`, the new skill.md is committed. The epoch is complete.
+Under the original rule (`delta > 0`) the new skill.md was committed and the epoch was complete.
+
+> **Failure accounting:** only **17 of 20** selection tasks were scored in this run.
+> The other 3 failed and were silently dropped, so 0.951 is a mean over successes.
+> Counting the failures as 0 gives **0.808**. Under the current gate
+> (`--max-failures 0`), this edit would have been held back until those tasks
+> were retried.
 
 > **Note on the 0.233 baseline**: This was measured before an infrastructure bug
 > was fixed (the Claude Code stop hook was intercepting subprocess calls and
@@ -694,21 +746,34 @@ After the gate (always, regardless of accept/reject), the optimizer rewrote the 
 
 ### Final Test Score
 
-> **0.861 mean score — 86% bug catch rate on 49 unseen tasks**
+> **0.861 mean score — 86% bug catch rate on 49 unseen tasks** (committed, ok-only)
 
-The test split (50 tasks, never touched during optimization) was run once after all epochs completed. One task timed out; 49 scored.
+The test split (50 tasks, never touched during optimisation) was run once after all
+epochs completed. One task (`task_132`) timed out and was dropped, and 49 were scored.
+With the missing task counted as 0, the test mean is **0.843**.
+
+**Caveats (found after the run):**
+- The skill's output example described three `auth_service` bugs (hardcoded
+  `JWT_SECRET`, refresh token not revoked, missing null check on the user lookup).
+  Those bugs are planted in test tasks too, so those tasks partly had their
+  answers in the prompt.
+- The optimizer's failure analysis showed the scorer's keyword lists, which
+  rewards trigger words over bug finding. Both issues are fixed in the code now.
+- Selection means were taken over successful tasks only (epoch 1: 17/20,
+  epoch 2: 18/20).
+- Epoch 3 was accepted on Δ = +0.007, which is below the effect of one task flipping.
 
 ### Full Optimization Trajectory
 
-| Phase | Score | Delta | Notes |
-|---|---|---|---|
-| Baseline (selection, corrupted) | 0.233 | — | Stop-hook bug inflated misses |
-| **Epoch 1** (ACCEPTED) | **0.951** | **+71.8%** | Cache collision + TTL + stampede sub-bullets |
-| Epoch 2 (REJECTED) | 0.926 | −2.5% | Call-site scanning + cents/dollars; regressed |
-| **Epoch 3** (ACCEPTED) | **0.958** | **+0.7%** | "Scan every call site" + multi-tenant check |
-| Epoch 4 (REJECTED) | 0.942 | −1.7% | Cross-entity collision scan; regressed |
-| Epoch 5 (REJECTED) | 0.942 | −1.7% | Helper API contract check; regressed |
-| **Test split (final)** | **0.861** | — | 50 unseen tasks; unbiased final score |
+| Phase | Score (committed, ok-only) | Δ (absolute) | Tasks scored | Failures as 0 | Notes |
+|---|---|---|---|---|---|
+| Baseline (selection, corrupted) | 0.233 | — | 20/20 | 0.233 | Stop-hook bug inflated misses |
+| **Epoch 1** (ACCEPTED) | **0.951** | **+0.718** | 17/20 | 0.808 | Cache collision + TTL + stampede sub-bullets |
+| Epoch 2 (REJECTED) | 0.926 | −0.025 | 18/20 | 0.833 | Call-site scanning + cents/dollars; regressed |
+| **Epoch 3** (ACCEPTED) | **0.958** | **+0.007** | 20/20 | 0.958 | "Scan every call site" + multi-tenant check; Δ is below one task flip |
+| Epoch 4 (REJECTED) | 0.942 | −0.017 | 20/20 | 0.942 | Cross-entity collision scan; regressed |
+| Epoch 5 (REJECTED) | 0.942 | −0.017 | 20/20 | 0.942 | Helper API contract check; regressed |
+| **Test split (final)** | **0.861** | — | 49/50 | 0.843 | `task_132` timed out; see caveats above |
 
 ### Final Test Split — Per-Category Catch Rates (49 unseen tasks)
 
@@ -763,7 +828,7 @@ The prompt cache is the dominant cost reduction mechanism. The skill.md system p
 │    3. propose_edit()       → sonnet × 1 (json_schema)              │
 │    4. apply_edit()         → exact string replace in skill.md       │
 │    5. run_rollout(select)  → haiku × 20 tasks (8 workers)          │
-│    6. gate(delta > 0)      → accept or revert                       │
+│    6. gate(Δ ≥ min_delta)  → accept or revert                       │
 │    7. slow_update()        → sonnet × 1                             │
 └─────────────────────────────────────────────────────────────────────┘
                     │ all model calls via
@@ -841,14 +906,19 @@ with ThreadPoolExecutor(max_workers=8) as pool:
 
 ### Resume Support
 
-Every rollout appends to a JSONL file. On re-run, already-processed IDs are skipped:
+Every rollout appends to a JSONL file, one record per task. Failed tasks get a
+`status: "error"` or `"timeout"` record scored 0. On re-run, a record is reused only
+if it succeeded *and* came from the same skill text (sha256) and model:
 
 ```python
-done_ids = {json.loads(line)["task_id"] for line in existing_file.splitlines()}
-pending = [t for t in tasks if t["id"] not in done_ids]
+keep = [r for r in latest_records if r["status"] == "ok"
+        and r["skill_sha256"] == current_sha and r["model"] == model]
 ```
 
-This is essential given session limits that interrupt runs mid-rollout.
+Failed, timed-out and stale records are re-run, and the previous file is kept as
+`<name>.stale-<timestamp>.jsonl`. The original code skipped any task id already in
+the file. That meant a failure was never retried, and results from an older skill
+could be silently reused.
 
 ---
 
@@ -919,25 +989,33 @@ fi
 ```
 claude-skills/
 ├── skill.md                           ← the skill document being optimized
-├── WIKI.md                            ← this document
-├── requirements.txt
+├── README.md / WIKI.md                ← overview / this document
+├── pyproject.toml, requirements.txt   ← packaging; runtime is stdlib + claude CLI
+├── .github/workflows/tests.yml        ← CI: pytest on Python 3.10 / 3.12 / 3.13
 │
 ├── src/
+│   ├── paths.py                       ← repo-root-anchored default paths
 │   ├── backend.py                     ← claude --print subprocess wrapper
-│   ├── runner.py                      ← parallel rollout with resume
-│   ├── scorer.py                      ← keyword-based scoring
-│   ├── optimizer.py                   ← TextGrad loop
+│   ├── runner.py                      ← parallel rollout, failure records, resume
+│   ├── scorer.py                      ← boundary-aware keyword recall + finding precision
+│   ├── optimizer.py                   ← TextGrad loop and keep/revert gate
 │   └── dataset/
 │       ├── scenarios.py               ← 6 TypeScript scenario templates
-│       └── generator.py              ← generates data/tasks.json
+│       └── generator.py               ← generates data/tasks.json (v1) and tasks_v2.json
+│
+├── tests/                             ← pytest suite; the claude CLI is always mocked
 │
 └── data/
-    ├── tasks.json                     ← 150 tasks (committed)
-    └── epochs/
+    ├── tasks.json                     ← v1: 150 tasks (used by every committed result)
+    ├── tasks_v2.json                  ← v2: v1 + 6 bug-free control PRs
+    ├── test_results_final.jsonl       ← final test run (49/50 scored)
+    └── epochs/                        ← the original run (pre-fix code)
         ├── epoch_000/                 ← baseline (score: 0.233)
-        ├── epoch_001/                 ← ACCEPTED: 0.233 → 0.951
-        ├── epoch_002/                 ← REJECTED: 0.951 → 0.926
-        └── epoch_003/                 ← in progress
+        ├── epoch_001/                 ← ACCEPTED: 0.233 → 0.951 (17/20 scored)
+        ├── epoch_002/                 ← REJECTED: 0.951 → 0.926 (18/20 scored)
+        ├── epoch_003/                 ← ACCEPTED: 0.951 → 0.958
+        ├── epoch_004/                 ← REJECTED: 0.958 → 0.942
+        └── epoch_005/                 ← REJECTED: 0.958 → 0.942
 ```
 
 Each epoch directory contains:
@@ -948,8 +1026,11 @@ epoch_NNN/
   proposed_edit.json       ← {target_step, rationale, old_text, new_text}
   skill_before.md          ← snapshot of skill.md before the edit
   skill_after.md           ← skill.md with proposed edit applied
-  selection_results.jsonl  ← 20 selection tasks scored with new skill
-  epoch_result.json        ← {accepted, delta, selection_before, selection_after}
+  selection_results.jsonl  ← selection tasks scored with new skill
+  selection_results_confirmN.jsonl ← optional confirmation re-runs (--confirm-runs)
+  epoch_result.json        ← {accepted, delta, selection_before, selection_after,
+                              min_delta, selection_scores, selection_failures,
+                              train_failures, reason}  (the last five are new)
 ```
 
 ---
@@ -963,8 +1044,9 @@ epoch_NNN/
 **Prerequisites**: Claude Code CLI installed and authenticated (`claude --version` works), Python 3.10+. No `ANTHROPIC_API_KEY` needed.
 
 ```bash
-git clone <repo-url> && cd claude-skills
-pip install -r requirements.txt
+git clone https://github.com/prabhay759/claude-skills && cd claude-skills
+pip install -e ".[dev]"
+pytest -q                      # offline: the claude CLI is mocked
 
 # Smoke test — one task, ~30 seconds
 python -m src.runner --split train --limit 1
@@ -973,7 +1055,7 @@ python -m src.runner --split train --limit 1
 Expected output:
 ```
 Running 1 tasks (8 workers)…
-[  1/ 1] task_001 | api_middleware  score=0.67  mean=0.67  cache_read=0  28.3s
+[  1/ 1] task_001 | api_middleware  score=0.67  mean(ok)=0.67  cache_read=0  28.3s
 ```
 
 ---
@@ -981,8 +1063,12 @@ Running 1 tasks (8 workers)…
 ## 17. Running the Optimizer
 
 ```bash
-# Full 3-epoch optimization run (recommended)
-python -m src.optimizer --epochs 3
+# Full 3-epoch optimization run, written to a fresh directory so the committed
+# v1 epochs in data/epochs stay intact
+python -m src.optimizer --epochs 3 --epochs-dir data/runs/v2/epochs
+
+# Stricter gate: require +0.03 on the first selection run and on one confirmation re-run
+python -m src.optimizer --epochs 3 --epochs-dir data/runs/v2/epochs --min-delta 0.03 --confirm-runs 1
 
 # Dry-run: propose and print the edit without applying it or running selection
 python -m src.optimizer --epochs 1 --dry-run
@@ -997,7 +1083,7 @@ python -m src.runner --split train --output data/my_eval.jsonl
 python -m src.runner --split test --output data/test_results_final.jsonl
 ```
 
-If the run is interrupted (session limit, network error), re-run the same command. The resume logic skips already-completed task IDs automatically.
+If the run is interrupted (session limit, network error), re-run the same command. Successful results produced with the same skill and model are reused. Failed, timed-out and stale ones are re-run.
 
 ---
 
@@ -1006,9 +1092,10 @@ If the run is interrupted (session limit, network error), re-run the same comman
 ```bash
 # Live summary of any results file
 python3 -c "
-import json; from pathlib import Path; from src.runner import load_results, summarise
-s = summarise(load_results(Path('data/epochs/epoch_001/train_results.jsonl')))
-print(f'mean={s[\"mean_score\"]:.3f}  catch={s[\"overall_catch_rate\"]:.1%}')
+import json; from pathlib import Path; from src.runner import load_results, select_tasks, summarise
+expected = select_tasks(Path('data/tasks.json'), 'train')   # missing tasks count as 0
+s = summarise(load_results(Path('data/epochs/epoch_001/train_results.jsonl')), expected)
+print(f'mean={s[\"mean_score\"]:.3f}  ok-only={s[\"mean_score_ok_only\"]:.3f}  failed={s[\"n_failed\"]}  catch={s[\"overall_catch_rate\"]:.1%}')
 for cat, v in sorted(s['by_category'].items(), key=lambda kv: kv[1]['rate']):
     bar = '█' * int(v['rate'] * 20)
     print(f'  {cat:<20} {v[\"caught\"]}/{v[\"total\"]}  {bar}  {v[\"rate\"]:.0%}')
@@ -1087,10 +1174,14 @@ Nothing in `src/optimizer.py` needs to change — the optimizer prompt is writte
 |---|---|---|---|
 | Reviewer model | `src/optimizer.py` `ROLLOUT_MODEL` | `claude-haiku-4-5-20251001` | Fast, cheap model for reviewing tasks |
 | Optimizer model | `src/optimizer.py` `OPTIMIZER_MODEL` | `claude-sonnet-4-6` | Stronger model for proposing edits |
-| Parallel workers | `src/runner.py` `workers=8` | 8 | Subprocess workers per rollout |
-| Subprocess timeout | `src/backend.py` `timeout=300` | 300 seconds | Per-call timeout |
-| Epochs directory | `src/optimizer.py` `EPOCHS_DIR` | `data/epochs/` | Where epoch results are saved |
-| Skill path | `src/optimizer.py` `SKILL_PATH` | `skill.md` | The skill document being optimized |
+| Parallel workers | `runner --workers` | 8 | Subprocess workers per rollout |
+| Per-task timeout | `runner --timeout` | 300 seconds | A timeout is recorded as `status: "timeout"` and scored 0 |
+| Dataset | `--tasks` | `data/tasks_v2.json` | `data/tasks.json` is the original v1 |
+| Gate minimum improvement | `optimizer --min-delta` | 0.02 | Originally `delta > 0` |
+| Confirmation re-runs | `optimizer --confirm-runs` | 0 | Each must also clear `--min-delta` |
+| Failed selection tasks tolerated | `optimizer --max-failures` | 0 | More than this rejects the edit as inconclusive |
+| Epochs directory | `optimizer --epochs-dir` | `data/epochs/` | Where epoch results are saved (repo-root anchored) |
+| Skill path | `src/paths.py` `SKILL_PATH` | `<repo>/skill.md` | The skill document being optimized |
 
 ### Typical Run Times
 
@@ -1107,4 +1198,4 @@ Nothing in `src/optimizer.py` needs to change — the optimizer prompt is writte
 
 ---
 
-*Last updated: Epoch 3 in progress. Test split (50 tasks) locked until optimization completes.*
+*Last updated: after the original run finished (epochs 1–5 and the single test-split run are all committed), and after the scorer, accounting, gate and leakage fixes. A fresh baseline, epochs and test run on dataset v2 with the current code are still pending.*
