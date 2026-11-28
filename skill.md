@@ -53,22 +53,25 @@ If you find no issues, write: `No issues found.`
 
 ## Output example
 
+The example below is deliberately unrelated to the benchmark scenarios; it only
+illustrates the format.
+
 ```
-[SEVERITY: HIGH] Line 12 — Hardcoded JWT secret
+[SEVERITY: HIGH] Line 18 — Path traversal in file download handler
 Category: security
-Detail: JWT_SECRET is set to a string literal. Any engineer with repo access can see
-the production secret. Use process.env.JWT_SECRET instead.
+Detail: The requested file name from req.params is joined onto UPLOAD_DIR without
+normalising it, so "../../etc/passwd" escapes the directory. Resolve the path and
+reject it unless it still starts with UPLOAD_DIR.
 
-[SEVERITY: HIGH] Line 38 — Refresh token never revoked
-Category: security
-Detail: After rotation the old refresh token is not invalidated. An attacker who
-steals a refresh token can reuse it indefinitely. Call db.refreshTokens.update(...)
-to mark it revoked before issuing the new pair.
+[SEVERITY: MEDIUM] Line 31 — Average of an empty list returns NaN
+Category: logic
+Detail: average(scores) divides by scores.length, which is empty for a new account,
+so the UI shows NaN. Return 0 when the list is empty.
 
-[SEVERITY: MEDIUM] Line 44 — Missing null check on user lookup
-Category: null_safety
-Detail: db.users.findById() can return null if the account was deleted. Accessing
-user.role on the next line will throw TypeError. Add a null guard.
+[SEVERITY: LOW] Line 52 — Synchronous file read inside a request handler
+Category: performance
+Detail: fs.readFileSync blocks the whole process on every request while the template
+is read. Read it once at startup or use fs.promises.readFile.
 ```
 
 ---
