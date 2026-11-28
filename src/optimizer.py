@@ -21,6 +21,7 @@ import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from src import paths as _paths
 from src.backend import complete
 from src.runner import run_rollout, summarise, load_results
 
@@ -28,8 +29,8 @@ from src.runner import run_rollout, summarise, load_results
 
 OPTIMIZER_MODEL = "claude-sonnet-4-6"
 ROLLOUT_MODEL   = "claude-haiku-4-5-20251001"
-EPOCHS_DIR      = Path("data/epochs")
-SKILL_PATH      = Path("skill.md")
+EPOCHS_DIR      = _paths.EPOCHS_DIR   # anchored at the repo root, not the cwd
+SKILL_PATH      = _paths.SKILL_PATH
 
 SLOW_UPDATE_RE  = re.compile(
     r"(<!-- SLOW_UPDATE_START -->)(.*?)(<!-- SLOW_UPDATE_END -->)",
@@ -65,7 +66,7 @@ _TASK_MAP: dict[str, dict] | None = None
 def _task_map() -> dict[str, dict]:
     global _TASK_MAP
     if _TASK_MAP is None:
-        tasks = json.loads(Path("data/tasks.json").read_text())
+        tasks = json.loads(_paths.TASKS_V1_PATH.read_text())
         _TASK_MAP = {t["id"]: t for t in tasks}
     return _TASK_MAP
 

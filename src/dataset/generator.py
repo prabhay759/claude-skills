@@ -21,10 +21,10 @@ from itertools import combinations
 from pathlib import Path
 
 from src.dataset.scenarios import SCENARIOS
+from src.paths import DATA_DIR
 
 SEED = 42
 SPLIT_SIZES = {"train": 80, "selection": 20, "test": 50}
-DATA_DIR = Path(__file__).parent.parent.parent / "data"
 
 
 def _make_diff(filename: str, code: str) -> str:

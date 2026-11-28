@@ -24,13 +24,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from src.backend import complete
+from src.paths import DATA_DIR, SKILL_PATH  # anchored at the repo root, not the cwd
 from src.scorer import score_review
 
 # ─── constants ────────────────────────────────────────────────────────────────
 
 DEFAULT_MODEL  = "claude-haiku-4-5-20251001"
-DATA_DIR       = Path(__file__).parent.parent / "data"
-SKILL_PATH     = Path(__file__).parent.parent / "skill.md"
 
 
 # ─── prompt helpers ───────────────────────────────────────────────────────────
